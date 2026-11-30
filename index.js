@@ -1,0 +1,939 @@
+require('dotenv').config();
+const http = require('http');
+const {
+    default: makeWASocket,
+    DisconnectReason,
+    Browsers,
+    delay,
+    normalizeMessageContent,
+    downloadMediaMessage
+} = require('@whiskeysockets/baileys');
+const pino = require('pino');
+const config = require('./src/config');
+const { createPostgresAuth, clearSession, getState, setState } = require('./src/postgresAuth');
+const { handleIncomingMessage, isCreatorQuestion } = require('./src/bot');
+const { getCurrentTimeString, getCurrentDateString, getCurrentYearString } = require('./src/schedule');
+const { checkBirthdayByDate, buildBirthdayMessages } = require('./src/people');
+const { getAIResponse, summarizeChatHistory, INTRO: AI_INTRO } = require('./src/ai');
+const { getBishkekDateTime, getWeatherReport, getCurrencyRates } = require('./src/live');
+const {
+    initPhoneBook,
+    getNameByJids,
+    getPhoneFromJids,
+    savePhoneEntry,
+    removePhoneEntry,
+    formatPhoneBook
+} = require('./src/phonebook');
+const {
+    getRouletteResponse,
+    getIqResponse
+} = require('./src/fun');
+const {
+    getUserMemory,
+    addUserFact,
+    clearUserMemory,
+    findUserByName,
+    saveChatTurn
+} = require('./src/memory');
+const { processRp, rpActions, personKeyFromJids, nameByJid } = require('./src/rp');
+const { createHandler: createAttendanceHandler } = require('./src/attendance');
+const { createRelations, RELATION_WORDS, ACCEPT_WORDS, DECLINE_WORDS, isRelationCommand } = require('./src/relations');
+const { createGroupStats } = require('./src/group');
+
+// ---------- защита от падений ----------
+process.on('unhandledRejection', (reason) => console.error('[unhandledRejection]', reason));
+process.on('uncaughtException', (err) => console.error('[uncaughtException]', err));
+
+// ---------- http для пинговалки ----------
+const PORT = process.env.PORT || 3000;
+http.createServer(createAttendanceHandler({ send: sendReportToGroup })).listen(PORT);
+
+async function sendReportToGroup(text) {
+    const jid = (process.env.REPORT_GROUP_JID || '').trim();
+    if (!jid) {
+        const list = [...groupMetaCache.entries()]
+            .map(([id, v]) => `${v.data?.subject || 'без названия'} — ${id}`).join('\n');
+        throw new Error('Не задан REPORT_GROUP_JID в .env.' + (list ? `\nГруппы бота:\n${list}` : ''));
+    }
+    if (!sock || !connected) throw new Error('Бот не подключён к WhatsApp');
+    await sock.sendMessage(jid, { text });
+}
+
+// ---------- состояние ----------
+const messageStore = new Map();
+const groupMetaCache = new Map();
+const lastMetaForceRefreshAt = new Map();
+const lastTagAllAt = new Map();
+const GROUP_META_TTL = 10 * 60 * 1000;
+const activeGroups = new Set(config.groupJids);
+const silentLogger = pino({ level: 'silent' });
+
+const relations = createRelations({
+    load: () => getState(config.databaseUrl, 'relations'),
+    save: (value) => setState(config.databaseUrl, 'relations', value)
+});
+
+const groupStats = createGroupStats({
+    load: () => getState(config.databaseUrl, 'group_stats'),
+    save: (value) => setState(config.databaseUrl, 'group_stats', value)
+});
+
+let sock = null;
+let connected = false;
+let starting = false;
+let reconnectTimer = null;
+
+// ---------- помощники ----------
+function scheduleReconnect(ms = 5000) {
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        startBot();
+    }, ms);
+}
+
+function getText(content) {
+    return (
+        content.conversation ||
+        content.extendedTextMessage?.text ||
+        content.imageMessage?.caption ||
+        content.videoMessage?.caption ||
+        content.documentMessage?.caption ||
+        ''
+    );
+}
+
+function getContextInfo(content) {
+    for (const value of Object.values(content)) {
+        if (value && typeof value === 'object' && value.contextInfo) return value.contextInfo;
+    }
+    return null;
+}
+
+const normJid = (jid) => String(jid || '').replace(/:\d+@/, '@');
+
+function isBotJid(s, jid) {
+    if (!jid) return false;
+    const n = normJid(jid);
+    const botId = s.user?.id ? normJid(s.user.id) : '';
+    const botLid = s.user?.lid ? normJid(s.user.lid) : '';
+    return (botId && n === botId) || (botLid && n === botLid);
+}
+
+async function getGroupMeta(s, jid, forceRefresh = false) {
+    const cached = groupMetaCache.get(jid);
+    if (!forceRefresh && cached && Date.now() - cached.t < GROUP_META_TTL) return cached.data;
+    try {
+        const data = await s.groupMetadata(jid);
+        groupMetaCache.set(jid, { t: Date.now(), data });
+        return data;
+    } catch (err) {
+        return cached ? cached.data : null;
+    }
+}
+
+async function refreshGroups(s) {
+    try {
+        const groups = await s.groupFetchAllParticipating();
+        for (const [jid, data] of Object.entries(groups)) {
+            activeGroups.add(jid);
+            groupMetaCache.set(jid, { t: Date.now(), data });
+        }
+        console.log(`Групп найдено: ${Object.keys(groups).length}`);
+        for (const [jid, data] of Object.entries(groups)) console.log(`  группа: ${data.subject} — ${jid}`);
+    } catch (err) {
+        console.error('Не удалось получить список групп:', err.message);
+    }
+}
+
+async function expandJids(s, remoteJid, initial) {
+    const jids = new Set();
+    const add = (v) => { if (typeof v === 'string' && v.includes('@')) jids.add(normJid(v)); };
+    initial.forEach(add);
+
+    if (remoteJid.endsWith('@g.us')) {
+        let meta = await getGroupMeta(s, remoteJid, false);
+        const matchParticipant = (metaObj) => {
+            if (!metaObj || !Array.isArray(metaObj.participants)) return false;
+            const known = new Set(jids);
+            let matched = false;
+            for (const p of metaObj.participants) {
+                const ids = [p.id, p.lid, p.jid, p.phoneNumber, p.pn].filter(x => typeof x === 'string');
+                if (ids.some(x => known.has(normJid(x)))) {
+                    ids.forEach(add);
+                    matched = true;
+                }
+            }
+            return matched;
+        };
+
+        const foundInCache = matchParticipant(meta);
+        // Если пришёл @lid, которого нет в кэше группы — принудительно обновляем список участников
+        if (!foundInCache && ![...jids].some(j => j.endsWith('@s.whatsapp.net'))) {
+            const lastForce = lastMetaForceRefreshAt.get(remoteJid) || 0;
+            if (Date.now() - lastForce > 15000) {
+                lastMetaForceRefreshAt.set(remoteJid, Date.now());
+                meta = await getGroupMeta(s, remoteJid, true);
+                matchParticipant(meta);
+            }
+        }
+    }
+
+    for (const jid of [...jids]) {
+        if (!jid.endsWith('@lid')) continue;
+        try {
+            const pn = await s.signalRepository?.lidMapping?.getPNForLID?.(jid);
+            add(pn);
+        } catch (e) { /* не поддерживается этой версией */ }
+    }
+
+    return [...jids];
+}
+
+async function resolveRpTarget(s, remoteJid, ctx) {
+    const cached = messageStore.get(ctx.stanzaId) || {};
+    const jids = await expandJids(s, remoteJid, [cached.participant, cached.participantAlt, ctx.participant]);
+    return { jids, pushName: cached.pushName || '' };
+}
+
+function nameFromJids(jids) {
+    const fromBook = getNameByJids(jids);
+    if (fromBook) return fromBook;
+    for (const jid of jids) {
+        const n = nameByJid(jid);
+        if (n) return n;
+    }
+    return '';
+}
+
+// Точное определение отправителя:
+// 1. Сначала по номеру телефона в базе phonebook.js (700214091 -> Умар, 501758481 -> Жаныл и т.д.)
+// 2. Затем из памяти Neon Postgres (custom_name)
+// 3. Затем pushName из WhatsApp
+async function resolveSender(s, msg, remoteJid) {
+    const fallbackJid = normJid(msg.key.participant || remoteJid);
+    const initial = [msg.key.participant, msg.key.participantAlt, msg.key.participantPn, msg.key.senderPn];
+    if (!remoteJid.endsWith('@g.us')) initial.push(remoteJid);
+    const jids = await expandJids(s, remoteJid, initial);
+
+    const phone = getPhoneFromJids(jids);
+    const key = phone || personKeyFromJids(jids) || fallbackJid;
+    const bookName = getNameByJids(jids);
+
+    let rememberedName = '';
+    if (!bookName && key) {
+        const mem = await getUserMemory(key);
+        if (mem?.custom_name) rememberedName = mem.custom_name;
+    }
+
+    const finalName = bookName || rememberedName || msg.pushName || 'Участник';
+    return {
+        key,
+        phone,
+        jids,
+        name: finalName,
+        isKnownByPhone: Boolean(bookName)
+    };
+}
+
+function getQuotedText(ctx) {
+    if (!ctx) return '';
+    const cached = ctx.stanzaId ? messageStore.get(ctx.stanzaId) : null;
+    if (cached?.text) return cached.text;
+    if (ctx.quotedMessage) {
+        const qContent = normalizeMessageContent(ctx.quotedMessage) || ctx.quotedMessage;
+        return getText(qContent);
+    }
+    return '';
+}
+
+async function extractMediaForAI(s, msg, content, ctx, remoteJid) {
+    let imageMedia = null;
+    let audioMedia = null;
+
+    const tryDownload = async (targetMsg) => {
+        try {
+            return await downloadMediaMessage(
+                targetMsg,
+                'buffer',
+                {},
+                { logger: silentLogger, reuploadRequest: s.updateMediaMessage }
+            );
+        } catch (err) {
+            console.error('[media] не удалось скачать медиа:', err.message);
+            return null;
+        }
+    };
+
+    if (content.imageMessage) {
+        const buf = await tryDownload(msg);
+        if (buf) imageMedia = { buffer: buf, mimeType: content.imageMessage.mimetype || 'image/jpeg' };
+    } else if (content.stickerMessage) {
+        const buf = await tryDownload(msg);
+        if (buf) imageMedia = { buffer: buf, mimeType: content.stickerMessage.mimetype || 'image/webp' };
+    }
+
+    if (content.audioMessage) {
+        const buf = await tryDownload(msg);
+        if (buf) audioMedia = { buffer: buf, mimeType: content.audioMessage.mimetype || 'audio/ogg' };
+    }
+
+    if (ctx && ctx.quotedMessage && (!imageMedia || !audioMedia)) {
+        const qContent = normalizeMessageContent(ctx.quotedMessage) || ctx.quotedMessage;
+        const fakeQuotedMsg = {
+            key: {
+                remoteJid,
+                id: ctx.stanzaId,
+                participant: ctx.participant
+            },
+            message: ctx.quotedMessage
+        };
+
+        if (!imageMedia && qContent.imageMessage) {
+            const buf = await tryDownload(fakeQuotedMsg);
+            if (buf) imageMedia = { buffer: buf, mimeType: qContent.imageMessage.mimetype || 'image/jpeg' };
+        } else if (!imageMedia && qContent.stickerMessage) {
+            const buf = await tryDownload(fakeQuotedMsg);
+            if (buf) imageMedia = { buffer: buf, mimeType: qContent.stickerMessage.mimetype || 'image/webp' };
+        }
+
+        if (!audioMedia && qContent.audioMessage) {
+            const buf = await tryDownload(fakeQuotedMsg);
+            if (buf) audioMedia = { buffer: buf, mimeType: qContent.audioMessage.mimetype || 'audio/ogg' };
+        }
+    }
+
+    return { imageMedia, audioMedia };
+}
+
+async function broadcastToGroups(texts) {
+    const messages = Array.isArray(texts) ? texts : [texts];
+    for (const jid of activeGroups) {
+        for (const text of messages) {
+            try {
+                await sock.sendMessage(jid, { text });
+                await delay(800);
+            } catch (err) {
+                console.error('Ошибка рассылки в', jid, err.message);
+            }
+        }
+    }
+}
+
+// ---------- поздравления с ДР: 06:00 по КР ----------
+let birthdayCheckedKey = '';
+let birthdayBusy = false;
+
+async function checkBirthdays() {
+    if (!sock || !connected || birthdayBusy) return;
+
+    const timeStr = getCurrentTimeString();
+    if (timeStr < config.birthdayTime || timeStr >= config.birthdayWindowEnd) return;
+
+    const dateStr = getCurrentDateString();
+    const key = `${getCurrentYearString()}-${dateStr}`;
+    if (birthdayCheckedKey === key) return;
+
+    birthdayBusy = true;
+    try {
+        const persons = checkBirthdayByDate(dateStr);
+        if (persons.length === 0) {
+            birthdayCheckedKey = key;
+            return;
+        }
+
+        const lastSent = await getState(config.databaseUrl, 'birthday_last_sent');
+        if (lastSent === key) {
+            birthdayCheckedKey = key;
+            return;
+        }
+
+        if (activeGroups.size === 0) await refreshGroups(sock);
+        if (activeGroups.size === 0) return;
+
+        for (const person of persons) {
+            await broadcastToGroups(buildBirthdayMessages(person));
+        }
+
+        await setState(config.databaseUrl, 'birthday_last_sent', key);
+        birthdayCheckedKey = key;
+    } catch (err) {
+        console.error('Ошибка проверки ДР:', err.message);
+    } finally {
+        birthdayBusy = false;
+    }
+}
+
+setInterval(() => { checkBirthdays().catch(() => {}); }, 15000);
+
+// ---------- общий вызов Gemini AI ----------
+async function sendAiReply(s, msg, remoteJid, query, ctx, content) {
+    if (query && isCreatorQuestion(query)) {
+        await s.sendMessage(remoteJid, { text: AI_INTRO }, { quoted: msg });
+        return;
+    }
+
+    const senderJid = msg.key.participant || remoteJid;
+    const sender = await resolveSender(s, msg, remoteJid);
+    const quotedText = getQuotedText(ctx);
+    const { imageMedia, audioMedia } = await extractMediaForAI(s, msg, content, ctx, remoteJid);
+
+    await s.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+    try {
+        const aiAnswer = await getAIResponse(remoteJid, senderJid, query, {
+            senderKey: sender.key,
+            senderPhone: sender.phone,
+            senderName: sender.name,
+            isKnownByPhone: sender.isKnownByPhone,
+            quotedText,
+            imageMedia,
+            audioMedia
+        });
+        await s.sendMessage(remoteJid, { text: aiAnswer }, { quoted: msg });
+    } finally {
+        await s.sendPresenceUpdate('paused', remoteJid).catch(() => {});
+    }
+}
+
+// ---------- /все (упоминание всех участников группы) ----------
+async function handleTagAll(s, msg, remoteJid, note) {
+    if (!remoteJid.endsWith('@g.us')) {
+        await s.sendMessage(remoteJid, { text: '📢 Команда `/все` работает только в группах.' }, { quoted: msg });
+        return;
+    }
+
+    const now = Date.now();
+    const last = lastTagAllAt.get(remoteJid) || 0;
+    if (now - last < config.tagAllCooldownMs) {
+        const wait = Math.ceil((config.tagAllCooldownMs - (now - last)) / 1000);
+        await s.sendMessage(remoteJid, { text: `⏳ Подожди ${wait} сек. перед следующим общим сбором.` }, { quoted: msg });
+        return;
+    }
+    lastTagAllAt.set(remoteJid, now);
+
+    const meta = await getGroupMeta(s, remoteJid);
+    const participants = (meta?.participants || []).map(p => p.id).filter(Boolean);
+    if (participants.length === 0) {
+        await s.sendMessage(remoteJid, { text: 'Не удалось получить список участников группы 😕' }, { quoted: msg });
+        return;
+    }
+
+    const title = note ? `📢 *Общий сбор:* ${note}` : '📢 *Внимание, общий сбор!*';
+    const tags = participants.map(jid => `@${jid.split('@')[0]}`).join(' ');
+    await s.sendMessage(
+        remoteJid,
+        { text: `${title}\n\n${tags}`, mentions: participants },
+        { quoted: msg }
+    );
+}
+
+// ---------- обработка специальных объектов-команд из bot.js ----------
+async function handleSpecialBotAction(s, msg, remoteJid, actionObj, ctx, content) {
+    if (actionObj.type === 'ai') {
+        await sendAiReply(s, msg, remoteJid, actionObj.query, ctx, content);
+        return;
+    }
+
+    if (actionObj.type === 'time') {
+        const dt = getBishkekDateTime();
+        const text =
+            `🕒 *Бишкек (Кыргызстан, UTC+6):*\n` +
+            `⏰ Время: *${dt.time}*\n` +
+            `📅 Дата: *${dt.weekday}, ${dt.date}*\n\n` +
+            `${dt.vibe}`;
+        await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        return;
+    }
+
+    if (actionObj.type === 'weather') {
+        await s.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+        try {
+            const text = await getWeatherReport(actionObj.city);
+            await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        } finally {
+            await s.sendPresenceUpdate('paused', remoteJid).catch(() => {});
+        }
+        return;
+    }
+
+    if (actionObj.type === 'currency') {
+        await s.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+        try {
+            const text = await getCurrencyRates();
+            await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        } finally {
+            await s.sendPresenceUpdate('paused', remoteJid).catch(() => {});
+        }
+        return;
+    }
+
+    if (actionObj.type === 'save_phone') {
+        const saved = await savePhoneEntry(actionObj.phone, actionObj.name);
+        const text = saved
+            ? `✅ Записала в базу номеров:\n📱 \`${saved.phone}\` ➔ *${saved.name}*\nТеперь когда напишет этот номер, я сразу узнаю, что это *${saved.name}*!`
+            : '⚠️ Некорректный номер или имя. Пример: `/номер 700214091 Умар`';
+        await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        return;
+    }
+
+    if (actionObj.type === 'del_phone') {
+        const ok = await removePhoneEntry(actionObj.phone);
+        const text = ok
+            ? `🗑️ Удалила номер \`${actionObj.phone}\` из добавленных.`
+            : '⚠️ Этот номер не найден среди добавленных (базовые номера вшиты в код).';
+        await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        return;
+    }
+
+    if (actionObj.type === 'list_phones') {
+        await s.sendMessage(remoteJid, { text: formatPhoneBook() }, { quoted: msg });
+        return;
+    }
+
+    if (actionObj.type === 'whoami') {
+        const sender = await resolveSender(s, msg, remoteJid);
+        const lines = [
+            `🪪 *Твоя карточка в боте:*`,
+            `• Имя: *${sender.name}*`,
+            `• Номер: ${sender.phone ? `\`${sender.phone}\`` : 'не определился (скрыт за LID)'}`,
+            `• Статус в базе: ${sender.isKnownByPhone ? '✅ Записан в базе номеров' : '⚠️ Не записан (добавь через `/номер`)'}`
+        ];
+        await s.sendMessage(remoteJid, { text: lines.join('\n') }, { quoted: msg });
+        return;
+    }
+
+    if (actionObj.type === 'roulette') {
+        const sender = await resolveSender(s, msg, remoteJid);
+        await s.sendMessage(remoteJid, { text: getRouletteResponse(sender.name) }, { quoted: msg });
+        return;
+    }
+
+    if (actionObj.type === 'iq') {
+        let targetName = actionObj.target;
+        if (!targetName && ctx && ctx.quotedMessage) {
+            const tInfo = await resolveRpTarget(s, remoteJid, ctx);
+            targetName = nameFromJids(tInfo.jids) || tInfo.pushName || 'Соперника';
+        }
+        if (!targetName) {
+            const sender = await resolveSender(s, msg, remoteJid);
+            targetName = sender.name;
+        }
+        await s.sendMessage(remoteJid, { text: getIqResponse(targetName) }, { quoted: msg });
+        return;
+    }
+
+    if (actionObj.type === 'summary') {
+        await s.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+        try {
+            const text = await summarizeChatHistory(remoteJid, actionObj.count || 45);
+            await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        } finally {
+            await s.sendPresenceUpdate('paused', remoteJid).catch(() => {});
+        }
+        return;
+    }
+
+    if (actionObj.type === 'remember') {
+        const sender = await resolveSender(s, msg, remoteJid);
+        if (!sender.key) {
+            await s.sendMessage(remoteJid, { text: '😕 Не удалось определить твой профиль.' }, { quoted: msg });
+            return;
+        }
+        const ok = await addUserFact(sender.key, actionObj.fact, sender.name);
+        const reply = ok
+            ? `🧠 Записала в память о тебе${sender.name ? `, *${sender.name}*` : ''}: «${actionObj.fact}»`
+            : '⚠️ Не удалось сохранить в базу данных, проверь DATABASE_URL.';
+        await s.sendMessage(remoteJid, { text: reply }, { quoted: msg });
+        return;
+    }
+
+    if (actionObj.type === 'forget') {
+        const sender = await resolveSender(s, msg, remoteJid);
+        if (!sender.key) return;
+        await clearUserMemory(sender.key);
+        await s.sendMessage(
+            remoteJid,
+            { text: '🧹 Очистила твоё сохранённое имя и факты из моей памяти!' },
+            { quoted: msg }
+        );
+        return;
+    }
+
+    if (actionObj.type === 'dossier') {
+        let mem = null;
+        let displayTitle = '';
+        let phoneLine = '';
+
+        if (ctx && ctx.quotedMessage) {
+            const targetInfo = await resolveRpTarget(s, remoteJid, ctx);
+            const targetKey = personKeyFromJids(targetInfo.jids);
+            const targetPhone = getPhoneFromJids(targetInfo.jids);
+            if (targetKey) mem = await getUserMemory(targetKey);
+            displayTitle = nameFromJids(targetInfo.jids) || mem?.custom_name || targetInfo.pushName || 'Участник';
+            if (targetPhone) phoneLine = `\n• Номер: \`${targetPhone}\``;
+        } else if (actionObj.target) {
+            mem = await findUserByName(actionObj.target);
+            displayTitle = mem?.custom_name || mem?.push_name || actionObj.target;
+        } else {
+            const sender = await resolveSender(s, msg, remoteJid);
+            if (sender.key) mem = await getUserMemory(sender.key);
+            displayTitle = sender.name || mem?.custom_name || 'Участник';
+            if (sender.phone) phoneLine = `\n• Номер: \`${sender.phone}\``;
+        }
+
+        if (!mem && !phoneLine) {
+            await s.sendMessage(
+                remoteJid,
+                { text: '📁 В моей памяти пока нет записей об этом человеке. Напиши `/номер 700214091 Умар` или `/запомни ...`!' },
+                { quoted: msg }
+            );
+            return;
+        }
+
+        const facts = Array.isArray(mem?.facts) && mem.facts.length > 0
+            ? mem.facts.map((f, idx) => `${idx + 1}. ${f}`).join('\n')
+            : '• Пока ничего не записано';
+
+        const dossierText =
+            `📁 *Досье Кагуи: ${displayTitle}*\n\n` +
+            `• Имя в базе: *${displayTitle}*${phoneLine}\n` +
+            `• Обращений к ИИ: *${mem?.msg_count || 0}*\n\n` +
+            `🧠 *Запомненные факты:*\n${facts}`;
+
+        await s.sendMessage(remoteJid, { text: dossierText }, { quoted: msg });
+        return;
+    }
+
+    if (actionObj.type === 'remind') {
+        const match = String(actionObj.raw || '').match(/^(\d+)\s*([смчsmh])\s+([\s\S]+)$/i);
+        if (!match) {
+            await s.sendMessage(
+                remoteJid,
+                { text: '⏰ Формат: `/напомни 15м сделать дз по алгебре` (поддерживаются `с`, `м`, `ч`).' },
+                { quoted: msg }
+            );
+            return;
+        }
+
+        const amount = parseInt(match[1], 10);
+        const unit = match[2].toLowerCase();
+        const reminderText = match[3].trim();
+        const multipliers = { с: 1000, s: 1000, м: 60000, m: 60000, ч: 3600000, h: 3600000 };
+        const delayMs = amount * (multipliers[unit] || 60000);
+
+        if (delayMs <= 0 || delayMs > 24 * 3600000) {
+            await s.sendMessage(
+                remoteJid,
+                { text: '⏰ Таймер можно поставить от 1 секунды до 24 часов.' },
+                { quoted: msg }
+            );
+            return;
+        }
+
+        const authorJid = msg.key.participant || remoteJid;
+        await s.sendMessage(
+            remoteJid,
+            { text: `⏰ Принято! Напомню через *${amount}${unit}*: «${reminderText}»` },
+            { quoted: msg }
+        );
+
+        setTimeout(() => {
+            if (!sock || !connected) return;
+            const tag = `@${authorJid.split('@')[0]}`;
+            sock.sendMessage(remoteJid, {
+                text: `🔔 *Напоминание* для ${tag}:\n${reminderText}`,
+                mentions: [authorJid]
+            }).catch(() => {});
+        }, delayMs);
+    }
+}
+
+// ---------- обработка входящих ----------
+async function handleMessage(s, msg) {
+    if (!msg.message) return;
+
+    const remoteJid = msg.key.remoteJid;
+    if (!remoteJid || remoteJid === 'status@broadcast') return;
+
+    const isGroup = remoteJid.endsWith('@g.us');
+    if (isGroup) activeGroups.add(remoteJid);
+
+    const content = normalizeMessageContent(msg.message) || {};
+    const msgText = getText(content);
+    const hasIncomingVoice = Boolean(content.audioMessage);
+    const hasIncomingImage = Boolean(content.imageMessage);
+    const senderParticipant = msg.key.participant || remoteJid;
+
+    if (msg.key.id) {
+        messageStore.set(msg.key.id, {
+            participant: senderParticipant,
+            participantAlt: msg.key.participantAlt || msg.key.participantPn || msg.key.senderPn || null,
+            pushName: msg.pushName || '',
+            fromMe: Boolean(msg.key.fromMe),
+            text: msgText
+        });
+        if (messageStore.size > 1000) {
+            messageStore.delete(messageStore.keys().next().value);
+        }
+    }
+
+    if (msg.key.fromMe) return;
+
+    if (!msgText && !hasIncomingVoice && !(hasIncomingImage && !isGroup)) return;
+
+    const ctx = getContextInfo(content);
+    const trimmed = msgText.trim();
+    const lowerText = trimmed.toLowerCase();
+
+    if (isGroup) {
+        resolveSender(s, msg, remoteJid)
+            .then((sender) => {
+                groupStats.recordMessage(remoteJid, sender).catch(() => {});
+                if (trimmed && !trimmed.startsWith('/')) {
+                    saveChatTurn(remoteJid, sender.key, sender.name || msg.pushName || 'Участник', 'user', trimmed).catch(() => {});
+                }
+            })
+            .catch(() => {});
+    }
+
+    if (!trimmed && hasIncomingVoice) {
+        const cachedQuoted = ctx?.stanzaId ? messageStore.get(ctx.stanzaId) : null;
+        const repliedToBot = Boolean(ctx?.quotedMessage) && (Boolean(cachedQuoted?.fromMe) || isBotJid(s, ctx?.participant));
+        if (!isGroup || repliedToBot) {
+            await sendAiReply(s, msg, remoteJid, '', ctx, content);
+        }
+        return;
+    }
+
+    if (!trimmed && hasIncomingImage && !isGroup) {
+        await sendAiReply(s, msg, remoteJid, '', ctx, content);
+        return;
+    }
+
+    // 1. RP: ответом на сообщение пишем «обнять», «пнуть» и т.д.
+    if (ctx && ctx.quotedMessage && Object.hasOwn(rpActions, lowerText)) {
+        await delay(300);
+        const target = await resolveRpTarget(s, remoteJid, ctx);
+        const actorJids = await expandJids(s, remoteJid, [
+            msg.key.participant, msg.key.participantAlt, msg.key.participantPn, msg.key.senderPn,
+            ...(isGroup ? [] : [remoteJid])
+        ]);
+        const actor = { jids: actorJids, pushName: msg.pushName || '' };
+
+        const rpResult = processRp(lowerText, target, actor);
+        if (rpResult) {
+            await s.sendMessage(remoteJid, { text: rpResult }, { quoted: msg });
+            return;
+        }
+    }
+
+    // 2. Отношения: «подружиться» / «встречаться» / «пожениться»
+    if (ctx && ctx.quotedMessage && Object.hasOwn(RELATION_WORDS, lowerText)) {
+        const targetInfo = await resolveRpTarget(s, remoteJid, ctx);
+        const sender = await resolveSender(s, msg, remoteJid);
+        const target = {
+            key: personKeyFromJids(targetInfo.jids),
+            name: nameFromJids(targetInfo.jids) || targetInfo.pushName
+        };
+        const text = await relations.propose(RELATION_WORDS[lowerText], sender, target);
+        await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        return;
+    }
+
+    // Ответ на предложение: «принять» / «отказаться»
+    const isAccept = ACCEPT_WORDS.has(lowerText);
+    const isDecline = DECLINE_WORDS.has(lowerText);
+    if (isAccept || isDecline) {
+        const sender = await resolveSender(s, msg, remoteJid);
+        const text = await relations.respond(sender, isAccept);
+        if (text) {
+            await s.sendMessage(remoteJid, { text }, { quoted: msg });
+            return;
+        }
+    }
+
+    // Команды отношений: /пара /пары /расстаться /развод /пол
+    if (isRelationCommand(msgText)) {
+        const sender = await resolveSender(s, msg, remoteJid);
+        const text = await relations.handleCommand(msgText, sender);
+        if (text) {
+            await s.sendMessage(remoteJid, { text }, { quoted: msg });
+            return;
+        }
+    }
+
+    // 3. Групповые команды со статистикой и упоминаниями
+    const parts = trimmed.split(/\s+/);
+    const cmd = (parts[0] || '').toLowerCase();
+    const arg = parts.slice(1).join(' ');
+
+    if (cmd === '/топ' || cmd === '/актив') {
+        const text = await groupStats.getTop(remoteJid, 10);
+        await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        return;
+    }
+
+    if (cmd === '/стата' || cmd === '/я' || cmd === '/ранг') {
+        const sender = await resolveSender(s, msg, remoteJid);
+        const text = await groupStats.getProfile(remoteJid, sender);
+        await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        return;
+    }
+
+    if (cmd === '/дуэль') {
+        if (!ctx || !ctx.quotedMessage) {
+            await s.sendMessage(remoteJid, { text: '⚔️ Ответь на сообщение соперника командой `/дуэль`, чтобы начать бой!' }, { quoted: msg });
+            return;
+        }
+        const sender = await resolveSender(s, msg, remoteJid);
+        const targetInfo = await resolveRpTarget(s, remoteJid, ctx);
+        const target = {
+            key: personKeyFromJids(targetInfo.jids),
+            name: nameFromJids(targetInfo.jids) || targetInfo.pushName || 'Соперник'
+        };
+        const text = await groupStats.runDuel(remoteJid, sender, target);
+        await s.sendMessage(remoteJid, { text }, { quoted: msg });
+        return;
+    }
+
+    if (cmd === '/все' || cmd === '/all') {
+        await handleTagAll(s, msg, remoteJid, arg);
+        return;
+    }
+
+    // 4. Основные и новые команды (bot.js)
+    const replyResult = handleIncomingMessage(msgText);
+    if (replyResult) {
+        if (typeof replyResult === 'object' && !Array.isArray(replyResult)) {
+            await handleSpecialBotAction(s, msg, remoteJid, replyResult, ctx, content);
+        } else if (Array.isArray(replyResult)) {
+            for (const part of replyResult) {
+                await s.sendMessage(remoteJid, { text: part }, { quoted: msg });
+                await delay(500);
+            }
+        } else {
+            await s.sendMessage(remoteJid, { text: replyResult }, { quoted: msg });
+        }
+        return;
+    }
+
+    // 5. Reply прямо на сообщение бота -> продолжаем живой диалог с Gemini
+    if (config.aiReplyTrigger && ctx && ctx.quotedMessage && !trimmed.startsWith('/')) {
+        const cachedQuoted = ctx.stanzaId ? messageStore.get(ctx.stanzaId) : null;
+        const repliedToBot = Boolean(cachedQuoted?.fromMe) || isBotJid(s, ctx.participant);
+        if (repliedToBot) {
+            await sendAiReply(s, msg, remoteJid, trimmed, ctx, content);
+            return;
+        }
+    }
+
+    // 6. В ЛС: если прислали фото с подписью — отвечаем как ИИ
+    if (!isGroup && hasIncomingImage && trimmed && !trimmed.startsWith('/')) {
+        await sendAiReply(s, msg, remoteJid, trimmed, ctx, content);
+    }
+}
+
+// ---------- запуск ----------
+async function startBot() {
+    if (!config.databaseUrl) {
+        console.error('DATABASE_URL не задан в .env — бот не запущен.');
+        return;
+    }
+    if (starting) return;
+    starting = true;
+
+    try {
+        // Загружаем сохранённую базу номеров из PostgreSQL
+        await initPhoneBook({
+            load: () => getState(config.databaseUrl, 'phone_book'),
+            save: (value) => setState(config.databaseUrl, 'phone_book', value)
+        });
+
+        const usePostgresAuthState = createPostgresAuth(config.databaseUrl);
+        const { state, saveCreds } = await usePostgresAuthState();
+
+        const s = makeWASocket({
+            auth: state,
+            printQRInTerminal: false,
+            browser: Browsers.ubuntu('Chrome'),
+            logger: silentLogger
+        });
+        sock = s;
+        connected = false;
+
+        s.ev.on('creds.update', saveCreds);
+
+        s.ev.on('connection.update', async (update) => {
+            if (s !== sock) return;
+            const { connection, lastDisconnect } = update;
+
+            if (connection === 'open') {
+                connected = true;
+                console.log('WhatsApp подключён. Модель Gemini:', config.aiModel);
+                await refreshGroups(s);
+            }
+
+            if (connection === 'close') {
+                connected = false;
+                const statusCode = lastDisconnect?.error?.output?.statusCode;
+                console.log('Соединение закрыто, код:', statusCode);
+
+                if (statusCode === DisconnectReason.loggedOut) {
+                    console.error('Выход из аккаунта. Сессия очищена, запрашиваю новый код привязки.');
+                    try { await clearSession(config.databaseUrl); } catch (e) { console.error(e.message); }
+                    scheduleReconnect(5000);
+                } else if (statusCode === DisconnectReason.connectionReplaced) {
+                    console.error('Сессия открыта в другом месте (конфликт). Повтор через 30 сек.');
+                    scheduleReconnect(30000);
+                } else {
+                    scheduleReconnect(5000);
+                }
+            }
+        });
+
+        s.ev.on('group-participants.update', async (ev) => {
+            if (s !== sock || !config.welcomeEnabled) return;
+            if (!ev?.id?.endsWith('@g.us') || !Array.isArray(ev.participants)) return;
+
+            if (ev.action === 'add') {
+                const newcomers = ev.participants.filter(jid => !isBotJid(s, jid));
+                if (!newcomers.length) return;
+                const tags = newcomers.map(jid => `@${jid.split('@')[0]}`).join(', ');
+                const text =
+                    `👋 Добро пожаловать в чат, ${tags}!\n` +
+                    `Я *Kaguya 2.0* — бот группы с Gemini ИИ, расписанием и играми.\n` +
+                    `Напиши \`/помощь\`, чтобы увидеть все команды ✨`;
+                await s.sendMessage(ev.id, { text, mentions: newcomers }).catch(() => {});
+            }
+        });
+
+        s.ev.on('messages.upsert', async (m) => {
+            if (s !== sock || m.type !== 'notify') return;
+            for (const msg of m.messages) {
+                try {
+                    await handleMessage(s, msg);
+                } catch (err) {
+                    console.error('[msg] ошибка обработки:', err.message);
+                }
+            }
+        });
+
+        if (!s.authState.creds.registered && config.pairPhone) {
+            const phoneNumber = config.pairPhone.replace(/[^0-9]/g, '');
+            await delay(3000);
+            try {
+                const code = await s.requestPairingCode(phoneNumber);
+                console.log(`КОД ПРИВЯЗКИ: ${code}`);
+            } catch (err) {
+                console.error('Не удалось получить код привязки:', err.message);
+            }
+        }
+    } catch (err) {
+        console.error('Ошибка запуска бота:', err.message);
+        scheduleReconnect(5000);
+    } finally {
+        starting = false;
+    }
+}
+
+startBot();
