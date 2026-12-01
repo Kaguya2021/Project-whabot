@@ -6,7 +6,8 @@ const {
     Browsers,
     delay,
     normalizeMessageContent,
-    downloadMediaMessage
+    downloadMediaMessage,
+    fetchLatestBaileysVersion
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const config = require('./src/config');
@@ -852,7 +853,17 @@ async function startBot() {
         const usePostgresAuthState = createPostgresAuth(config.databaseUrl);
         const { state, saveCreds } = await usePostgresAuthState();
 
+        let waVersion;
+        try {
+            const { version, isLatest } = await fetchLatestBaileysVersion();
+            waVersion = version;
+            console.log(`Версия WA Web: ${version.join('.')} (актуальная: ${isLatest})`);
+        } catch (err) {
+            console.warn('Не удалось получить свежую версию WA Web, используется встроенная:', err.message);
+        }
+
         const s = makeWASocket({
+            ...(waVersion ? { version: waVersion } : {}),
             auth: state,
             printQRInTerminal: false,
             browser: Browsers.ubuntu('Chrome'),
