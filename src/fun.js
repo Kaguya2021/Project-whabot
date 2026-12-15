@@ -198,8 +198,8 @@ function getShipResponse(raw) {
     let a, b;
 
     if (!text) {
-        const boys = studentsBirthdays.filter(s => s.gender === 'm');
-        const girls = studentsBirthdays.filter(s => s.gender === 'f');
+        const boys = studentsBirthdays.filter(s => s.gender === 'm' && s.name !== 'Эмир');
+        const girls = studentsBirthdays.filter(s => s.gender === 'f' && s.name !== 'Жаныл');
         const boy = pick(boys);
         const girl = pick(girls);
         if (Math.random() < 0.5) {
